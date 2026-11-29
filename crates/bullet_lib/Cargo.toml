@@ -73,3 +73,7 @@ path = "../../examples/multilayer.rs"
 name = "ti_multilayer"
 path = "../../examples/ti_multilayer.rs"
 
+[[example]]
+name = "ti_multilayer_evo"
+path = "../../examples/ti_multilayer_evo.rs"
+
