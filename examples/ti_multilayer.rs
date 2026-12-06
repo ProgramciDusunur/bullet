@@ -31,7 +31,7 @@ use bullet_trainer::{
     run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
 
-const L1_SIZE: usize = 384;
+const L1_SIZE: usize = 512;
 const L2_SIZE: usize = 16;
 const L3_SIZE: usize = 32;
 const NUM_OUTPUT_BUCKETS: usize = 8;
