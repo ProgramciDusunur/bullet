@@ -31,7 +31,7 @@ use bullet_trainer::{
     run::{DefaultDevice, HostPool, TrainingSchedule, TrainingSteps, train},
 };
 
-const L1_SIZE: usize = 512;
+const L1_SIZE: usize = 384;
 const L2_SIZE: usize = 16;
 const L3_SIZE: usize = 32;
 const NUM_OUTPUT_BUCKETS: usize = 8;
@@ -95,7 +95,7 @@ fn main() {
     let is_kaggle = std::path::Path::new("/kaggle").exists();
 
     let data_path = if is_kaggle {
-        "/kaggle/input/datasets/adrianladoni/combined-multilayer-60m-ti-45m-games/combined-multilayer-60m-ti-45m-games.vf"
+        "/kaggle/input/datasets/adrianladoni/combined-multilayer-60m-ti-60m-games/combined-multilayer-60m-ti-60m-games.vf"
     } else {
         "../combined-multilayer-45m-games.vf"
     };
