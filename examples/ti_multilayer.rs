@@ -95,7 +95,7 @@ fn main() {
     let is_kaggle = std::path::Path::new("/kaggle").exists();
 
     let data_path = if is_kaggle {
-        "/kaggle/input/datasets/adrianladoni/combined-multilayer-60m-ti-45m-games/combined-multilayer-60m-ti-45m-games.vf"
+        "/kaggle/input/datasets/adrianladoni/combined-multilayer-60m-ti-60m-games/combined-multilayer-60m-ti-60m-games.vf"
     } else {
         "../combined-multilayer-45m-games.vf"
     };
@@ -284,7 +284,7 @@ fn main() {
         |_, _, _| {},
         |optimiser, step| {
             let superbatch = step.superbatch();
-            if superbatch.is_multiple_of(25) || superbatch == step.final_superbatch() {
+            if superbatch.is_multiple_of(100) || superbatch == step.final_superbatch() {
                 let name = format!("{net_id}-{superbatch}");
                 save_to_checkpoint(optimiser, &saved_format, &format!("checkpoints/{name}"));
                 println!("Saved [{name}]");
