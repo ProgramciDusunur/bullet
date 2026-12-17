@@ -101,11 +101,11 @@ fn main() {
     };
 
     let (loader_threads, mapper_threads) = if is_kaggle {
-        (32, 24) 
+        (32, 24)
     } else {
         (12, 4)
     };
-    
+
     let buffer_size_mb = if is_kaggle { 49152 } else { 4096 };
 
     let psqt = ChessBucketsMirrored::new(BUCKET_LAYOUT);
@@ -135,13 +135,13 @@ fn main() {
 
             let stm_hidden = (l0_psqt.matmul(stm_psqt) + l0_threats.forward(stm_threats)).screlu();
             let ntm_hidden = (l0_psqt.matmul(ntm_psqt) + l0_threats.forward(ntm_threats)).screlu();
-            
+
             let hidden_layer = stm_hidden.concat(ntm_hidden);
-            
+
             let l1_out = l1.forward(hidden_layer).select(output_buckets).screlu();
             let l2_out = l2.forward(l1_out).select(output_buckets).crelu();
             let output = l3.forward(l2_out).select(output_buckets);
-            
+
             let loss = output.sigmoid().squared_error(target);
 
             (Some(loss.reduce_sum_batch()), vec![("output".to_string(), output)])
@@ -197,35 +197,11 @@ fn main() {
     let l1_clip = AdamWParams { max_weight: L1_RANGE, min_weight: -L1_RANGE, ..Default::default() };
     optimiser.set_params_for_weight("l1w", l1_clip);
 
-    let superbatches = 480;
-
-    let schedule = TrainingSchedule {
-        steps: TrainingSteps {
-            batch_size: 16_384,
-            batches_per_superbatch: 6104,
-            start_superbatch: 1,
-            end_superbatch: superbatches,
-        },
-        lr_schedule: lr::Warmup {
-            inner: lr::CosineDecayLR { 
-                initial_lr: 0.001, 
-                final_lr: 0.001 * 0.3f32.powi(5), 
-                final_superbatch: superbatches 
-            },
-            warmup_batches: 800,
-        }.boxed(),
-        log_rate: 128,
-        track_grad_norms: false,
-    };
-
-    let reader = ViriBinpackLoader::new(
-        data_path, 
-        buffer_size_mb, 
-        loader_threads, 
-        ViriFilter::Custom(filter::should_keep)
-    );
-
-    let make_mapper = |psqt: ChessBucketsMirrored, threats: ThreatInputs, output_buckets: MaterialCount<NUM_OUTPUT_BUCKETS>| {
+    let make_mapper = |psqt: ChessBucketsMirrored,
+                       threats: ThreatInputs,
+                       output_buckets: MaterialCount<NUM_OUTPUT_BUCKETS>,
+                       wdl_start: f32,
+                       wdl_end: f32| {
         ModelInputsMapper::build(
             &model_inputs,
             move |pos, step, (((((stm_threats, ntm_threats), stm_psqt), ntm_psqt), buckets), target)| {
@@ -265,18 +241,47 @@ fn main() {
 
                 let result = f32::from(pos.result) / 2.0;
                 let score = 1.0 / (1.0 + (f32::from(-pos.score) / SCALE).exp());
-                let wdl_scheduler = wdl::LinearWDL { start: 0.2, end: 0.5 };
+                let wdl_scheduler = wdl::LinearWDL { start: wdl_start, end: wdl_end };
                 let lambda = wdl_scheduler.blend(step.batch(), step.superbatch(), step.final_superbatch());
                 target[0] = lambda * result + (1. - lambda) * score;
             },
         )
     };
 
-    let mapper = make_mapper(psqt, threats.clone(), output_buckets);
-    let eval_mapper = make_mapper(psqt, threats, output_buckets);
-
     let net_id = "potential-ti-384hl-ml";
+    std::fs::create_dir_all("checkpoints").unwrap();
 
+    // STAGE 1: MAIN TRAINING
+    let superbatches = 480;
+
+    let schedule = TrainingSchedule {
+        steps: TrainingSteps {
+            batch_size: 16_384,
+            batches_per_superbatch: 6104,
+            start_superbatch: 1,
+            end_superbatch: superbatches,
+        },
+        lr_schedule: lr::Warmup {
+            inner: lr::CosineDecayLR {
+                initial_lr: 0.001,
+                final_lr: 0.001 * 0.3f32.powi(5),
+                final_superbatch: superbatches,
+            },
+            warmup_batches: 800,
+        }.boxed(),
+        log_rate: 128,
+        track_grad_norms: false,
+    };
+
+    let reader = ViriBinpackLoader::new(
+        data_path,
+        buffer_size_mb,
+        loader_threads,
+        ViriFilter::Custom(filter::should_keep),
+    );
+    let mapper = make_mapper(psqt, threats.clone(), output_buckets, 0.2, 0.5);
+
+    println!("\n=== STAGE 1: ANA EĞİTİM ({superbatches} SB | WDL 0.20 -> 0.50 | decay=0.01) ===");
     train(
         &mut optimiser,
         schedule,
@@ -290,8 +295,76 @@ fn main() {
                 println!("Saved [{name}]");
             }
         },
-    ).unwrap();
+    ).unwrap();    
 
+    // STAGE 2: FINE-TUNING
+    let ft_data_path = data_path;
+    let ft_superbatches = 120;
+    let ft_wdl_start = 0.60;
+    let ft_wdl_end = 0.60;
+    let ft_initial_lr = 0.0001;
+    let ft_final_lr = 0.000001;
+    let ft_warmup_batches = 800;
+
+    let ft_params = AdamWParams { decay: 0.0, ..Default::default() };
+    let ft_l0_clip = AdamWParams { max_weight: 0.99, min_weight: -0.99, ..ft_params };
+    let ft_l1_clip = AdamWParams { max_weight: L1_RANGE, min_weight: -L1_RANGE, ..ft_params };
+
+    optimiser.set_params_for_weight("l0/psqt", ft_l0_clip);
+    optimiser.set_params_for_weight("l0/fac", ft_l0_clip);
+    optimiser.set_params_for_weight("l0/threatsw", ft_l0_clip);
+    optimiser.set_params_for_weight("l0/threatsb", ft_params);
+    optimiser.set_params_for_weight("l1w", ft_l1_clip);
+    optimiser.set_params_for_weight("l1b", ft_params);
+    optimiser.set_params_for_weight("l2w", ft_params);
+    optimiser.set_params_for_weight("l2b", ft_params);
+    optimiser.set_params_for_weight("l3w", ft_params);
+    optimiser.set_params_for_weight("l3b", ft_params);
+
+    let ft_schedule = TrainingSchedule {
+        steps: TrainingSteps {
+            batch_size: 16_384,
+            batches_per_superbatch: 6104,
+            start_superbatch: 1,
+            end_superbatch: ft_superbatches,
+        },
+        lr_schedule: lr::Warmup {
+            inner: lr::CosineDecayLR {
+                initial_lr: ft_initial_lr,
+                final_lr: ft_final_lr,
+                final_superbatch: ft_superbatches,
+            },
+            warmup_batches: ft_warmup_batches,
+        }.boxed(),
+        log_rate: 128,
+        track_grad_norms: false,
+    };
+
+    let ft_reader = ViriBinpackLoader::new(
+        ft_data_path,
+        buffer_size_mb,
+        loader_threads,
+        ViriFilter::Custom(filter::should_keep),
+    );
+    let ft_mapper = make_mapper(psqt, threats.clone(), output_buckets, ft_wdl_start, ft_wdl_end);
+
+    println!("\n=== STAGE 2: FINE-TUNING ({ft_superbatches} SB | WDL {ft_wdl_start:.2} -> {ft_wdl_end:.2} | LR {ft_initial_lr} -> {ft_final_lr} | decay=0.0) ===");
+    train(
+        &mut optimiser,
+        ft_schedule,
+        ReadMapLoader::new(ft_reader, ft_mapper, mapper_threads as u8),
+        |_, _, _| {},
+        |optimiser, step| {
+            let superbatch = step.superbatch();
+            if superbatch.is_multiple_of(40) || superbatch == step.final_superbatch() {
+                let name = format!("{net_id}-ft-{superbatch}");
+                save_to_checkpoint(optimiser, &saved_format, &format!("checkpoints/{name}"));
+                println!("Saved [{name}]");
+            }
+        },
+    ).unwrap();
+    
+    let eval_mapper = make_mapper(psqt, threats, output_buckets, ft_wdl_start, ft_wdl_end);
     evaluator.load_device_weights(optimiser.weights()).unwrap();
     let pool = HostPool::new(device.clone());
 
@@ -380,5 +453,3 @@ fn main() {
         println!("EVAL: {}", SCALE * value);
     }
 }
-
-
