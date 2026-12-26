@@ -95,9 +95,9 @@ fn main() {
     let is_kaggle = std::path::Path::new("/kaggle").exists();
 
     let data_path = if is_kaggle {
-        "/kaggle/input/datasets/adrianladoni/combined-ml1-end6to14-ml45m-ti60m-games/combined-ml1-end6to14-ml45m-ti60m-games.vf"
+        "/kaggle/input/datasets/adrianladoni/combined-multilayer-60m-ti-60m-tf400k/combined-multilayer-60m-ti-60m-tf400k.vf"
     } else {
-        "../combined-multilayer-45m-games.vf"
+        "../combined-multilayer-60m-ti-60m-tf400k.vf"
     };
 
     let (loader_threads, mapper_threads) = if is_kaggle {

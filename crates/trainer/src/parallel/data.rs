@@ -16,6 +16,7 @@ use bullet_compiler::{
 use bullet_gpu::{
     buffer::{Buffer, PinnedBuffer, SyncOnValue},
     function::Function,
+    graph::Graph,
     kernel::{CompiledKernel, KernelSrc},
     pointwise::PointwiseBuilder,
     runtime::{Device, DeviceProps, Gpu, Stream},
@@ -65,15 +66,18 @@ pub struct Bound<G: Gpu> {
 struct Csr<G: Gpu> {
     offsets: Arc<Buffer<G>>,
     indices: Arc<Buffer<G>>,
-    expand: CompiledKernel<G>,
+    expand: Arc<CompiledKernel<G>>,
 }
 
 pub struct Upload<'a, G: Gpu> {
     copies: Vec<SyncOnValue<G, &'a PinnedBuffer<G>>>,
-    expands: Vec<SyncOnValue<G, &'a CompiledKernel<G>>>,
+    expands: Vec<SyncOnValue<G, Arc<CompiledKernel<G>>>>,
 }
 
 struct RankRun<G: Gpu> {
+    // Drop graphs before `func` since `capture_pair` detaches the `&Function<G>` borrow.
+    graphs: Option<[Graph<G, ()>; 2]>,
+    slot: usize,
     func: Function<G>,
     bound: Bound<G>,
     rows: Range<usize>,
@@ -211,6 +215,10 @@ impl<G: Gpu, S: OptimiserState<G>> DataParallel<G, S> {
                 run.norms = Some(NormRun { names: norms.names.clone(), sqnorms, func: None, tensors: BTreeMap::new() });
             }
 
+            // Capture after `norms.acc` (if any) is inserted into `rank.bound.tensors`.
+            rank.graphs = capture_pair(&rank.func, &rank.bound, &replica.compute)
+                .map_err(TrainingError::GradientCalculationError)?;
+
             run.ranks.push(rank);
         }
 
@@ -289,6 +297,9 @@ impl<G: Gpu, S: OptimiserState<G>> DataParallel<G, S> {
         sync_all(backward).and(sync_all(lrs)).and(uploads.sync()).map_err(TrainingError::Unexpected)?;
 
         if host.is_some() {
+            for rank in &mut run.ranks {
+                rank.slot ^= 1;
+            }
             swap_batches(run.ranks.iter_mut().map(|rank| &mut rank.bound));
         }
 
@@ -320,6 +331,9 @@ impl<G: Gpu, S: OptimiserState<G>> DataParallel<G, S> {
         sync_all(lrs).and(uploads.sync()).map_err(TrainingError::Unexpected)?;
 
         if host.is_some() {
+            for rank in &mut run.ranks {
+                rank.slot ^= 1;
+            }
             swap_batches(run.ranks.iter_mut().map(|rank| &mut rank.bound));
         }
 
@@ -343,12 +357,12 @@ impl<G: Gpu> RunState<G> {
         lrs.collect::<Result<_, _>>().map_err(TrainingError::Unexpected)
     }
 
-    fn backward(&self, compute: &[Arc<Stream<G>>]) -> Result<Vec<SyncOnValue<G, &Function<G>>>, TrainingError<G>> {
+    fn backward(&self, compute: &[Arc<Stream<G>>]) -> Result<Vec<SyncOnValue<G, ()>>, TrainingError<G>> {
         let backward = self
             .ranks
             .iter()
             .zip(compute)
-            .map(|(rank, compute)| rank.func.execute(compute.clone(), &rank.bound.tensors));
+            .map(|(rank, compute)| launch_or_execute(rank.graphs.as_ref(), rank.slot, &rank.func, &rank.bound, compute));
         backward.collect::<Result<_, _>>().map_err(TrainingError::GradientCalculationError)
     }
 
@@ -409,6 +423,8 @@ impl<G: Gpu> RankRun<G> {
         let bound = Bound::new(defn, lowered, gmap, &replica.weights, device, rows.len(), batch_size);
 
         Ok(Self {
+            graphs: None,
+            slot: 0,
             func,
             bound: bound.map_err(TrainingError::Unexpected)?,
             rows,
@@ -612,6 +628,62 @@ pub fn compile<G: Gpu>(device: &Arc<Device<G>>, ir: TensorIR) -> Result<Function
     let mut func = Function::new(device.clone(), ir).map_err(TrainingError::CompilingBackwards)?;
     func.prealloc().map_err(TrainingError::Unexpected)?;
     Ok(func)
+}
+
+fn use_graphs<G: Gpu>(device: &Device<G>) -> bool {
+    device.props().supports_graphs() && std::env::var("BULLET_CUDA_GRAPH").map_or(true, |x| x != "0")
+}
+
+pub fn capture_pair<G: Gpu>(
+    func: &Function<G>,
+    bound: &Bound<G>,
+    stream: &Arc<Stream<G>>,
+) -> Result<Option<[Graph<G, ()>; 2]>, G::Error> {
+    if !use_graphs(&stream.device()) {
+        return Ok(None);
+    }
+
+    // Warm up once so any lazy initialisation (e.g. cuBLAS handles) stays outside the graphs.
+    func.execute(stream.clone(), &bound.tensors)?.value()?;
+
+    let slot_tensors = |batch: &TensorMap<G>| {
+        let mut tensors = bound.tensors.clone();
+        for RankInput { node, name, .. } in &bound.inputs {
+            tensors.insert(*node, batch[name].clone());
+        }
+        tensors
+    };
+
+    let capture_one = |tensors: &BTreeMap<NodeId, Arc<Buffer<G>>>| {
+        Graph::capture(stream, || {
+            let guard = func.execute(stream.clone(), tensors)?;
+            // SAFETY: `&Function<G>` is a shared reference with a trivial drop;
+            // callers drop the returned graphs before `func`.
+            let sync = unsafe { guard.detach_value() };
+            Ok(SyncOnValue::new(sync, ()))
+        })
+    };
+
+    let g0 = capture_one(&slot_tensors(&bound.batch))?;
+    let g1 = capture_one(&slot_tensors(&bound.next))?;
+    Ok(Some([g0, g1]))
+}
+
+pub fn launch_or_execute<G: Gpu>(
+    graphs: Option<&[Graph<G, ()>; 2]>,
+    slot: usize,
+    func: &Function<G>,
+    bound: &Bound<G>,
+    stream: &Arc<Stream<G>>,
+) -> Result<SyncOnValue<G, ()>, G::Error> {
+    match graphs {
+        Some(pair) => pair[slot].launch(),
+        None => {
+            let guard = func.execute(stream.clone(), &bound.tensors)?;
+            // SAFETY: `&Function<G>` has a trivial drop; callers wait/release safely.
+            Ok(SyncOnValue::new(unsafe { guard.detach_value() }, ()))
+        }
+    }
 }
 
 fn update_replica<G: Gpu, S: OptimiserState<G>>(

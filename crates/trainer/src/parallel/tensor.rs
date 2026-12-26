@@ -16,6 +16,7 @@ use bullet_compiler::{
 use bullet_gpu::{
     buffer::{Buffer, SyncOnValue},
     function::Function,
+    graph::Graph,
     runtime::{Device, Gpu, Stream},
 };
 
@@ -28,7 +29,7 @@ use crate::{
 use super::{
     StepOutput,
     comm::Comm,
-    data::{Bound, Replica, Upload, check_devices, compile, swap_batches, update_weights},
+    data::{Bound, Replica, Upload, capture_pair, check_devices, compile, launch_or_execute, swap_batches, update_weights},
     drain, load_state, release_all,
     split::{gather_rows, merge_state_dirs, scatter_rows, split_state_dir},
     sync_all, write_state,
@@ -63,6 +64,10 @@ struct RunState<G: Gpu> {
 }
 
 struct RankRun<G: Gpu> {
+    // Drop graphs before `before`/`after` since `capture_pair` detaches their borrows.
+    before_graphs: Option<[Graph<G, ()>; 2]>,
+    after_graphs: Option<[Graph<G, ()>; 2]>,
+    slot: usize,
     before: Function<G>,
     after: Function<G>,
     bound: Bound<G>,
@@ -224,7 +229,10 @@ impl<G: Gpu, S: OptimiserState<G>> TensorParallel<G, S> {
             self.check = Some(check);
         }
 
-        self.run = Some(RunState::new(&self.replicas, &self.locals, batch_size, batch_size, grad_norms)?);
+        let mut run = RunState::new(&self.replicas, &self.locals, batch_size, batch_size, grad_norms)?;
+        let compute = self.streams(|replica| &replica.compute);
+        run.capture_graphs(&compute).map_err(TrainingError::GradientCalculationError)?;
+        self.run = Some(run);
 
         Ok(())
     }
@@ -279,6 +287,9 @@ impl<G: Gpu, S: OptimiserState<G>> TensorParallel<G, S> {
         sync_all(lrs).and(uploads.sync()).map_err(TrainingError::Unexpected)?;
 
         if host.is_some() {
+            for rank in &mut run.ranks {
+                rank.slot ^= 1;
+            }
             swap_batches(run.ranks.iter_mut().map(|rank| &mut rank.bound));
         }
 
@@ -424,7 +435,18 @@ impl<G: Gpu> RunState<G> {
             }
 
             let (tgf, tlr) = (scalar(1.0 / host_batch as f32)?, scalar(0.0)?);
-            runs.push(RankRun { before, after, bound, partial, partial_loss, tgf, tlr });
+            runs.push(RankRun {
+                before_graphs: None,
+                after_graphs: None,
+                slot: 0,
+                before,
+                after,
+                bound,
+                partial,
+                partial_loss,
+                tgf,
+                tlr,
+            });
         }
 
         let devices = replicas.iter().map(|replica| replica.device.clone()).collect::<Vec<_>>();
@@ -459,19 +481,32 @@ impl<G: Gpu> RunState<G> {
         Ok(uploads)
     }
 
-    fn before(&self, compute: &[Arc<Stream<G>>]) -> Result<Vec<SyncOnValue<G, &Function<G>>>, G::Error> {
+    fn capture_graphs(&mut self, compute: &[Arc<Stream<G>>]) -> Result<(), G::Error> {
+        for (rank, stream) in self.ranks.iter_mut().zip(compute) {
+            rank.before_graphs = capture_pair(&rank.before, &rank.bound, stream)?;
+            rank.after_graphs = capture_pair(&rank.after, &rank.bound, stream)?;
+        }
+
+        Ok(())
+    }
+
+    fn before(&self, compute: &[Arc<Stream<G>>]) -> Result<Vec<SyncOnValue<G, ()>>, G::Error> {
         self.ranks
             .iter()
             .zip(compute)
-            .map(|(rank, stream)| rank.before.execute(stream.clone(), &rank.bound.tensors))
+            .map(|(rank, stream)| {
+                launch_or_execute(rank.before_graphs.as_ref(), rank.slot, &rank.before, &rank.bound, stream)
+            })
             .collect()
     }
 
-    fn after(&self, compute: &[Arc<Stream<G>>]) -> Result<Vec<SyncOnValue<G, &Function<G>>>, G::Error> {
+    fn after(&self, compute: &[Arc<Stream<G>>]) -> Result<Vec<SyncOnValue<G, ()>>, G::Error> {
         self.ranks
             .iter()
             .zip(compute)
-            .map(|(rank, stream)| rank.after.execute(stream.clone(), &rank.bound.tensors))
+            .map(|(rank, stream)| {
+                launch_or_execute(rank.after_graphs.as_ref(), rank.slot, &rank.after, &rank.bound, stream)
+            })
             .collect()
     }
 
