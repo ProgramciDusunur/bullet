@@ -289,7 +289,7 @@ fn main() {
         |_, _| {},
         |optimiser, step| {
             let superbatch = step.superbatch();
-            if superbatch.is_multiple_of(100) || superbatch == step.final_superbatch() {
+            if superbatch.is_multiple_of(200) || superbatch == step.final_superbatch() {
                 let name = format!("{net_id}-{superbatch}");
                 save_to_checkpoint(optimiser, &saved_format, &format!("checkpoints/{name}"));
                 println!("Saved [{name}]");
