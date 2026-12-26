@@ -14,7 +14,7 @@ use bullet_gpu::runtime::{self, Device, Gpu};
 
 use crate::optimiser::{Optimiser, OptimiserState};
 
-#[cfg(not(any(feature = "cuda", feature = "rocm")))]
+#[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal")))]
 pub type DefaultDevice = Device<runtime::mock::MockGpu>;
 
 #[cfg(feature = "cuda")]
@@ -22,6 +22,9 @@ pub type DefaultDevice = Device<runtime::cuda::Cuda>;
 
 #[cfg(all(feature = "rocm", not(feature = "cuda")))]
 pub type DefaultDevice = Device<runtime::rocm::ROCm>;
+
+#[cfg(feature = "metal")]
+pub type DefaultDevice = Device<runtime::metal::Metal>;
 
 #[derive(Debug)]
 pub enum TrainingError<G: Gpu> {
@@ -77,7 +80,7 @@ pub fn train<G: Gpu, O: OptimiserState<G>>(
     optimiser: &mut Optimiser<G, O>,
     schedule: TrainingSchedule,
     dataloader: impl DataLoader,
-    batch_callback: impl FnMut(&mut Optimiser<G, O>, Step, f32),
+    batch_callback: impl FnMut(Step, f32),
     superbatch_callback: impl FnMut(&mut Optimiser<G, O>, Step),
 ) -> Result<(), TrainingError<G>> {
     let mut console = logger::ConsoleObserver::new(schedule.steps, schedule.log_rate);
@@ -87,11 +90,12 @@ pub fn train<G: Gpu, O: OptimiserState<G>>(
     })
 }
 
+/// See `train`
 pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
     optimiser: &mut Optimiser<G, O>,
     schedule: TrainingSchedule,
     dataloader: impl DataLoader,
-    mut batch_callback: impl FnMut(&mut Optimiser<G, O>, Step, f32),
+    mut batch_callback: impl FnMut(Step, f32),
     mut superbatch_callback: impl FnMut(&mut Optimiser<G, O>, Step),
     observer: &mut (impl FnMut(&TrainingEvent) + ?Sized),
 ) -> Result<(), TrainingError<G>> {
@@ -185,8 +189,8 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
             return Err(TrainingError::DataLoadingError(DataLoadingError::TooManyBatchesReceived));
         }
 
-        let lrate = lr(step);
-        let output = optimiser.step(lrate, &mut || receiver.recv().ok())?;
+        let learning_rate = lr(step);
+        let output = optimiser.step(learning_rate, &mut || receiver.recv().ok())?;
         batch_queued = output.next_queued;
 
         let error = output.loss / steps.batch_size as f32;
@@ -201,13 +205,13 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         observer(&TrainingEvent::BatchCompleted {
             step,
             loss: error,
-            learning_rate: lrate,
+            learning_rate,
             elapsed: timer.elapsed(),
             superbatch_elapsed: superbatch_timer.elapsed(),
             grad_norm,
         });
 
-        batch_callback(optimiser, step, error);
+        batch_callback(step, error);
 
         if step.batch() == step.batches_per_superbatch() - 1 {
             let error = running_loss / steps.batches_per_superbatch as f32;

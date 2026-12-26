@@ -286,7 +286,7 @@ fn main() {
         &mut optimiser,
         schedule,
         ReadMapLoader::new(reader, mapper, mapper_threads as u8),
-        |_, _, _| {},
+        |_, _| {},
         |optimiser, step| {
             let superbatch = step.superbatch();
             if superbatch.is_multiple_of(100) || superbatch == step.final_superbatch() {
@@ -353,7 +353,7 @@ fn main() {
         &mut optimiser,
         ft_schedule,
         ReadMapLoader::new(ft_reader, ft_mapper, mapper_threads as u8),
-        |_, _, _| {},
+        |_, _| {},
         |optimiser, step| {
             let superbatch = step.superbatch();
             if superbatch.is_multiple_of(40) || superbatch == step.final_superbatch() {

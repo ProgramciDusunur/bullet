@@ -13,10 +13,8 @@ use std::{
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use bullet_compiler::tensor::TValue;
 use bullet_gpu::{
-    buffer::{Buffer, SyncOnValue},
-    kernel::CompiledKernel,
+    buffer::{Buffer, SyncOnDrop, SyncOnValue},
     runtime::{Device, Gpu, Stream},
 };
 
@@ -26,59 +24,70 @@ use crate::{
     run::{PreparedBatchHost, TrainingError},
 };
 
-pub struct OptimiserUpdateSync<'a, G: Gpu> {
-    kernels: Vec<SyncOnValue<G, &'a CompiledKernel<G>>>,
-    copies: Vec<SyncOnValue<G, &'a TValue>>,
+/// Keeps everything used by an optimiser update alive until synced
+///
+/// This doesn't borrow from the optimiser, so further
+/// updates can be queued before this one has finished
+pub struct OptimiserUpdateSync<G: Gpu> {
+    // one per stream
+    syncs: Vec<SyncOnDrop<G>>,
 }
 
-impl<'a, G: Gpu> Default for OptimiserUpdateSync<'a, G> {
+impl<G: Gpu> Default for OptimiserUpdateSync<G> {
     fn default() -> Self {
-        Self { kernels: Vec::new(), copies: Vec::new() }
+        Self { syncs: Vec::new() }
     }
 }
 
-impl<'a, G: Gpu> OptimiserUpdateSync<'a, G> {
-    pub fn push_kernel(&mut self, val: SyncOnValue<G, &'a CompiledKernel<G>>) {
-        self.kernels.push(val);
-    }
+impl<G: Gpu> OptimiserUpdateSync<G> {
+    pub fn push<T: 'static>(&mut self, val: SyncOnValue<G, T>) -> Result<(), G::Error> {
+        let stream = val.stream();
 
-    pub fn push_copy(&mut self, val: SyncOnValue<G, &'a TValue>) {
-        self.copies.push(val);
-    }
-
-    pub fn extend_by(&mut self, mut other: Self) {
-        self.kernels.append(&mut other.kernels);
-        self.copies.append(&mut other.copies);
-    }
-
-    pub fn sync(self) -> Result<(), G::Error> {
-        for kernel in self.kernels {
-            kernel.value()?;
+        match self.syncs.iter_mut().find(|sync| sync.stream() == stream) {
+            Some(sync) => sync.absorb(val),
+            None => {
+                let mut sync = SyncOnDrop::new(stream);
+                sync.absorb(val)?;
+                self.syncs.push(sync);
+                Ok(())
+            }
         }
+    }
 
-        for copy in self.copies {
-            copy.value()?;
+    pub fn extend_by(&mut self, other: Self) -> Result<(), G::Error> {
+        for sync in other.syncs {
+            self.push(SyncOnValue::new(sync, ()))?;
         }
 
         Ok(())
     }
+
+    /// Only wait for work queued up until now when syncing,
+    /// see `SyncOnDrop::checkpoint`
+    pub fn checkpoint(&mut self) -> Result<(), G::Error> {
+        self.syncs.iter_mut().try_for_each(SyncOnDrop::checkpoint)
+    }
+
+    pub fn sync(self) -> Result<(), G::Error> {
+        self.syncs.into_iter().try_for_each(SyncOnDrop::sync)
+    }
 }
 
-pub(crate) type OptimiserUpdateResult<'a, G> = Result<OptimiserUpdateSync<'a, G>, <G as Gpu>::Error>;
+pub(crate) type OptimiserUpdateResult<G> = Result<OptimiserUpdateSync<G>, <G as Gpu>::Error>;
 
 pub trait OptimiserState<G: Gpu>: Sized {
     type Params: Clone + Debug + Default;
 
     fn new(device: &Arc<Device<G>>, size: usize, params: Self::Params) -> Result<Self, G::Error>;
 
-    fn update<'a>(
-        &'a mut self,
+    fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         weights: Arc<Buffer<G>>,
         grads: Arc<Buffer<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
-    ) -> OptimiserUpdateResult<'a, G>;
+    ) -> OptimiserUpdateResult<G>;
 
     fn reset(&mut self) -> Result<(), G::Error>;
 
@@ -109,7 +118,7 @@ pub struct Optimiser<G: Gpu, S: OptimiserState<G>> {
 }
 
 pub trait AdditionalUpdate<G: Gpu>: 'static {
-    fn apply_update<'a>(&'a mut self, weights: &TensorMap<G>) -> OptimiserUpdateResult<'a, G>;
+    fn apply_update(&mut self, weights: &TensorMap<G>) -> OptimiserUpdateResult<G>;
 }
 
 impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
@@ -187,13 +196,13 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
         self.post_update.push(Box::new(additional));
     }
 
-    pub fn update<'a>(
-        &'a mut self,
+    pub fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
         gradients: &TensorMap<G>,
-    ) -> OptimiserUpdateResult<'a, G> {
+    ) -> OptimiserUpdateResult<G> {
         if self.ranks() > 1 {
             return Err("Optimiser::update only supports a single device!".to_string().into());
         }

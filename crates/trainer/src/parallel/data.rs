@@ -162,15 +162,15 @@ impl<G: Gpu, S: OptimiserState<G>> DataParallel<G, S> {
         self.comm.broadcast(0, &streams, &bufs)
     }
 
-    pub fn update<'a>(
-        &'a mut self,
+    pub fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
         gradients: &TensorMap<G>,
-        pre_update: &'a mut [Box<dyn AdditionalUpdate<G>>],
-        post_update: &'a mut [Box<dyn AdditionalUpdate<G>>],
-    ) -> OptimiserUpdateResult<'a, G> {
+        pre_update: &mut [Box<dyn AdditionalUpdate<G>>],
+        post_update: &mut [Box<dyn AdditionalUpdate<G>>],
+    ) -> OptimiserUpdateResult<G> {
         let replica = &mut self.replicas[0];
         update_replica(replica, pre_update, post_update, stream, gradient_factor, learning_rate, gradients)
     }
@@ -614,39 +614,39 @@ pub fn compile<G: Gpu>(device: &Arc<Device<G>>, ir: TensorIR) -> Result<Function
     Ok(func)
 }
 
-fn update_replica<'a, G: Gpu, S: OptimiserState<G>>(
-    replica: &'a mut Replica<G, S>,
-    pre_update: &'a mut [Box<dyn AdditionalUpdate<G>>],
-    post_update: &'a mut [Box<dyn AdditionalUpdate<G>>],
+fn update_replica<G: Gpu, S: OptimiserState<G>>(
+    replica: &mut Replica<G, S>,
+    pre_update: &mut [Box<dyn AdditionalUpdate<G>>],
+    post_update: &mut [Box<dyn AdditionalUpdate<G>>],
     stream: &Arc<Stream<G>>,
     gradient_factor: Arc<Buffer<G>>,
     learning_rate: Arc<Buffer<G>>,
     gradients: &TensorMap<G>,
-) -> OptimiserUpdateResult<'a, G> {
+) -> OptimiserUpdateResult<G> {
     let mut sync = OptimiserUpdateSync::default();
 
     for additional in pre_update {
-        sync.extend_by(additional.apply_update(&replica.weights)?);
+        sync.extend_by(additional.apply_update(&replica.weights)?)?;
     }
 
     let state = &mut replica.state;
-    sync.extend_by(update_weights(state, &replica.weights, stream, gradient_factor, learning_rate, gradients)?);
+    sync.extend_by(update_weights(state, &replica.weights, stream, gradient_factor, learning_rate, gradients)?)?;
 
     for additional in post_update {
-        sync.extend_by(additional.apply_update(&replica.weights)?);
+        sync.extend_by(additional.apply_update(&replica.weights)?)?;
     }
 
     Ok(sync)
 }
 
-pub fn update_weights<'a, G: Gpu, S: OptimiserState<G>>(
-    state: &'a mut BTreeMap<String, S>,
+pub fn update_weights<G: Gpu, S: OptimiserState<G>>(
+    state: &mut BTreeMap<String, S>,
     weights: &TensorMap<G>,
     stream: &Arc<Stream<G>>,
     gradient_factor: Arc<Buffer<G>>,
     learning_rate: Arc<Buffer<G>>,
     gradients: &TensorMap<G>,
-) -> OptimiserUpdateResult<'a, G> {
+) -> OptimiserUpdateResult<G> {
     let mut sync = OptimiserUpdateSync::default();
 
     for (id, single) in state {
@@ -659,7 +659,7 @@ pub fn update_weights<'a, G: Gpu, S: OptimiserState<G>>(
                 grads.clone(),
                 gradient_factor.clone(),
                 learning_rate.clone(),
-            )?);
+            )?)?;
         }
     }
 
@@ -689,7 +689,7 @@ fn reduce_and_update<G: Gpu, S: OptimiserState<G>>(
     for ((replica, rank), stream) in replicas.iter_mut().zip(&run.ranks).zip(compute) {
         let (tgf, tlr) = (rank.tgf.clone(), rank.tlr.clone());
         let update = update_weights(&mut replica.state, &replica.weights, stream, tgf, tlr, &rank.bound.grads);
-        updates.extend_by(update.map_err(TrainingError::OptimiserUpdateError)?);
+        updates.extend_by(update.map_err(TrainingError::OptimiserUpdateError)?).map_err(TrainingError::Unexpected)?;
     }
 
     updates.sync().map_err(TrainingError::Unexpected)?;

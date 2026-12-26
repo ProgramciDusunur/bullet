@@ -539,14 +539,14 @@ impl<G: Gpu> Check<G> {
     }
 }
 
-fn exchange_and_update<'a, G: Gpu, S: OptimiserState<G>>(
+fn exchange_and_update<G: Gpu, S: OptimiserState<G>>(
     run: &RunState<G>,
-    replicas: &'a mut [Replica<G, S>],
+    replicas: &mut [Replica<G, S>],
     roles: &BTreeMap<String, WeightRole>,
     split_comm: &Comm<G>,
     head_comm: &Comm<G>,
     compute: &[Arc<Stream<G>>],
-) -> Result<OptimiserUpdateSync<'a, G>, TrainingError<G>> {
+) -> Result<OptimiserUpdateSync<G>, TrainingError<G>> {
     run.comm.all_reduce(compute, &run.partials()).map_err(TrainingError::Unexpected)?;
 
     let after = run.after(compute).map_err(TrainingError::GradientCalculationError)?;
@@ -559,7 +559,7 @@ fn exchange_and_update<'a, G: Gpu, S: OptimiserState<G>>(
     for ((replica, rank), stream) in replicas.iter_mut().zip(&run.ranks).zip(compute) {
         let (tgf, tlr) = (rank.tgf.clone(), rank.tlr.clone());
         let update = update_weights(&mut replica.state, &replica.weights, stream, tgf, tlr, &rank.bound.grads);
-        updates.extend_by(update.map_err(TrainingError::OptimiserUpdateError)?);
+        updates.extend_by(update.map_err(TrainingError::OptimiserUpdateError)?).map_err(TrainingError::Unexpected)?;
     }
 
     Ok(updates)
