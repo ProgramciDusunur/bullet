@@ -251,6 +251,54 @@ fn main() {
     let net_id = "potential-ti-384hl-ml";
     std::fs::create_dir_all("checkpoints").unwrap();
 
+    // STAGE 0: PRE-TRAINING
+    let pre_superbatches = 40;
+    let pre_initial_lr = 0.0015;
+    let pre_final_lr = 0.001;
+
+    let pre_schedule = TrainingSchedule {
+        steps: TrainingSteps {
+            batch_size: 16_384,
+            batches_per_superbatch: 6104,
+            start_superbatch: 1,
+            end_superbatch: pre_superbatches,
+        },
+        lr_schedule: lr::Warmup {
+            inner: lr::CosineDecayLR {
+                initial_lr: pre_initial_lr,
+                final_lr: pre_final_lr,
+                final_superbatch: pre_superbatches,
+            },
+            warmup_batches: 800,
+        }.boxed(),
+        log_rate: 128,
+        track_grad_norms: false,
+    };
+
+    let pre_reader = ViriBinpackLoader::new(
+        data_path,
+        buffer_size_mb,
+        loader_threads,
+        ViriFilter::Custom(filter::should_keep),
+    );
+    let pre_mapper = make_mapper(psqt, threats.clone(), output_buckets, 0.0, 0.0);
+
+    println!("\n=== STAGE 0: PRE-TRAINING ({pre_superbatches} SB | WDL 0.00 -> 0.00 | LR {pre_initial_lr} -> {pre_final_lr} | decay=0.01) ===");
+    train(
+        &mut optimiser,
+        pre_schedule,
+        ReadMapLoader::new(pre_reader, pre_mapper, mapper_threads as u8),
+        |_, _| {},
+        |optimiser, step| {
+            let superbatch = step.superbatch();
+            if superbatch == step.final_superbatch() {
+                let name = format!("{net_id}-pre-{superbatch}");
+                save_to_checkpoint(optimiser, &saved_format, &format!("checkpoints/{name}"));
+                println!("Saved [{name}]");
+            }
+        },
+    ).unwrap();
+
     // STAGE 1: MAIN TRAINING
     let superbatches = 480;
 
