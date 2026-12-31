@@ -89,15 +89,15 @@ impl<G: Gpu, S: OptimiserState<G>> Executor<G, S> {
         }
     }
 
-    pub fn update<'a>(
-        &'a mut self,
+    pub fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
         gradients: &TensorMap<G>,
-        pre_update: &'a mut [Box<dyn AdditionalUpdate<G>>],
-        post_update: &'a mut [Box<dyn AdditionalUpdate<G>>],
-    ) -> OptimiserUpdateResult<'a, G> {
+        pre_update: &mut [Box<dyn AdditionalUpdate<G>>],
+        post_update: &mut [Box<dyn AdditionalUpdate<G>>],
+    ) -> OptimiserUpdateResult<G> {
         match self {
             Self::Data(data) => data.update(stream, gradient_factor, learning_rate, gradients, pre_update, post_update),
             Self::Tensor(_) => unreachable!("tensor parallelism always spans several devices"),

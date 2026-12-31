@@ -42,7 +42,7 @@ pub struct Comm<G: Gpu> {
 struct Shard<G: Gpu> {
     stage: Vec<Option<Arc<Buffer<G>>>>,
     reduced: Arc<Buffer<G>>,
-    sum: CompiledKernel<G>,
+    sum: Arc<CompiledKernel<G>>,
 }
 
 impl<G: Gpu> Comm<G> {
@@ -133,7 +133,7 @@ impl<G: Gpu> Comm<G> {
         tensor: usize,
         streams: &[Arc<Stream<G>>],
         bufs: &[Vec<Arc<Buffer<G>>>],
-    ) -> Result<SyncOnValue<G, &CompiledKernel<G>>, G::Error> {
+    ) -> Result<SyncOnValue<G, Arc<CompiledKernel<G>>>, G::Error> {
         let shard = self.shards[rank][tensor].as_ref().unwrap();
         let inputs = shard.stage.iter().flatten().cloned().collect();
         shard.sum.execute(streams[rank].clone(), inputs, vec![bufs[rank][tensor].clone(), shard.reduced.clone()])
